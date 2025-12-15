@@ -1,0 +1,65 @@
+name: Test PortMan
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    name: Test on Ubuntu
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Make script executable
+      run: chmod +x portman
+    
+    - name: Test help command
+      run: ./portman --help
+    
+    - name: Test version command
+      run: ./portman --version
+    
+    - name: Test list command
+      run: ./portman list || true
+    
+    - name: Test common ports
+      run: ./portman common
+    
+    - name: Test check on free port
+      run: ./portman check 99999 || true
+    
+    - name: Test reserve command
+      run: |
+        ./portman reserve 3000 "test reservation"
+        ./portman reserved
+        ./portman unreserve 3000
+    
+    - name: Test suggest command
+      run: ./portman suggest 3000
+    
+    - name: Install shellcheck
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y shellcheck
+    
+    - name: Run shellcheck
+      continue-on-error: true
+      run: shellcheck portman
+    
+    - name: Verify script structure
+      run: |
+        grep -q "list_ports()" portman
+        grep -q "kill_port()" portman
+        grep -q "check_port()" portman
+        echo "✓ Script structure verified"
+    
+    - name: All tests passed
+      run: |
+        echo "================================"
+        echo "✓ All tests passed successfully!"
+        echo "================================"

@@ -1,0 +1,503 @@
+#!/bin/bash
+
+# PortMan - Smart Port Manager
+# Version: 1.0.0
+
+VERSION="1.0.0"
+SCRIPT_NAME="portman"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+MAGENTA='\033[0;35m'
+NC='\033[0m'
+
+print_success() { echo -e "${GREEN}✓${NC} $1"; }
+print_error() { echo -e "${RED}✗${NC} $1"; }
+print_info() { echo -e "${BLUE}ℹ${NC} $1"; }
+print_warning() { echo -e "${YELLOW}⚠${NC} $1"; }
+print_header() { echo -e "${CYAN}${1}${NC}"; }
+
+# Data directory
+PORTMAN_DIR="$HOME/.portman"
+RESERVED_FILE="$PORTMAN_DIR/reserved.txt"
+HISTORY_FILE="$PORTMAN_DIR/history.log"
+mkdir -p "$PORTMAN_DIR"
+touch "$RESERVED_FILE" "$HISTORY_FILE"
+
+show_usage() {
+    cat << EOF
+${BLUE}PortMan${NC} - Smart Port Manager v${VERSION}
+
+${YELLOW}Usage:${NC}
+    $SCRIPT_NAME <command> [options]
+
+${YELLOW}Commands:${NC}
+    list                     List all listening ports
+    check <port>             Check what's using a port
+    kill <port>              Kill process on port
+    reserve <port> <note>    Reserve a port with note
+    unreserve <port>         Remove port reservation
+    reserved                 List reserved ports
+    common                   Show common port numbers
+    suggest <port>           Suggest alternative ports
+    history <port>           Show port usage history
+
+${YELLOW}Options:${NC}
+    -h, --help              Show this help
+    -v, --version           Show version
+    -a, --all               Show all connections (not just listening)
+
+${YELLOW}Examples:${NC}
+    $SCRIPT_NAME list
+        → Show all listening ports
+
+    $SCRIPT_NAME check 8080
+        → See what's using port 8080
+
+    $SCRIPT_NAME kill 3000
+        → Kill whatever is on port 3000
+
+    $SCRIPT_NAME reserve 3000 "React dev server"
+        → Mark port 3000 as reserved
+
+    $SCRIPT_NAME suggest 3000
+        → Get alternative port suggestions
+
+${YELLOW}Quick Actions:${NC}
+    Port busy? Kill it:        $SCRIPT_NAME kill 8080
+    Need alternative?:         $SCRIPT_NAME suggest 8080
+    Document usage:            $SCRIPT_NAME reserve 8080 "my app"
+
+EOF
+}
+
+show_version() {
+    echo "$SCRIPT_NAME version $VERSION"
+}
+
+# Get process info for a port
+get_port_info() {
+    local port="$1"
+    
+    if command -v lsof &> /dev/null; then
+        lsof -i ":$port" -sTCP:LISTEN -t 2>/dev/null
+    elif command -v ss &> /dev/null; then
+        ss -lptn "sport = :$port" 2>/dev/null | grep -oP 'pid=\K[0-9]+'
+    else
+        print_error "Neither lsof nor ss available"
+        return 1
+    fi
+}
+
+# Get process details
+get_process_details() {
+    local pid="$1"
+    
+    if [ -z "$pid" ]; then
+        return 1
+    fi
+    
+    local name=$(ps -p "$pid" -o comm= 2>/dev/null)
+    local cmd=$(ps -p "$pid" -o args= 2>/dev/null)
+    local user=$(ps -p "$pid" -o user= 2>/dev/null)
+    
+    echo "$name|$cmd|$user"
+}
+
+# Identify well-known services
+identify_service() {
+    local port="$1"
+    
+    case "$port" in
+        20|21) echo "FTP" ;;
+        22) echo "SSH" ;;
+        23) echo "Telnet" ;;
+        25) echo "SMTP" ;;
+        53) echo "DNS" ;;
+        80) echo "HTTP" ;;
+        110) echo "POP3" ;;
+        143) echo "IMAP" ;;
+        443) echo "HTTPS" ;;
+        465) echo "SMTPS" ;;
+        587) echo "SMTP (submission)" ;;
+        993) echo "IMAPS" ;;
+        995) echo "POP3S" ;;
+        1433) echo "MSSQL" ;;
+        3000) echo "Dev Server (common)" ;;
+        3306) echo "MySQL" ;;
+        5000) echo "Flask/Dev (common)" ;;
+        5432) echo "PostgreSQL" ;;
+        5672) echo "RabbitMQ" ;;
+        6379) echo "Redis" ;;
+        8000) echo "Dev Server (common)" ;;
+        8080) echo "HTTP Alt/Tomcat" ;;
+        8443) echo "HTTPS Alt" ;;
+        8888) echo "Jupyter/Alt HTTP" ;;
+        9000) echo "Dev Server (common)" ;;
+        27017) echo "MongoDB" ;;
+        *) echo "" ;;
+    esac
+}
+
+# List all listening ports
+list_ports() {
+    print_header "═══════════════════════════════════════════════════════════════"
+    print_header "                    LISTENING PORTS"
+    print_header "═══════════════════════════════════════════════════════════════"
+    echo ""
+    
+    printf "${CYAN}%-8s %-15s %-10s %-30s${NC}\n" "PORT" "PROCESS" "USER" "DESCRIPTION"
+    echo "────────────────────────────────────────────────────────────────────"
+    
+    local ports=()
+    
+    if command -v ss &> /dev/null; then
+        ports=($(ss -ltn | grep LISTEN | awk '{print $4}' | grep -oP ':\K[0-9]+$' | sort -n | uniq))
+    elif command -v netstat &> /dev/null; then
+        ports=($(netstat -ltn | grep LISTEN | awk '{print $4}' | grep -oP ':\K[0-9]+$' | sort -n | uniq))
+    else
+        print_error "Neither ss nor netstat available"
+        return 1
+    fi
+    
+    for port in "${ports[@]}"; do
+        local pid=$(get_port_info "$port")
+        
+        if [ -n "$pid" ]; then
+            local details=$(get_process_details "$pid")
+            local process=$(echo "$details" | cut -d'|' -f1)
+            local cmd=$(echo "$details" | cut -d'|' -f2)
+            local user=$(echo "$details" | cut -d'|' -f3)
+            
+            # Get service name
+            local service=$(identify_service "$port")
+            
+            # Check if reserved
+            local reserved=$(grep "^$port:" "$RESERVED_FILE" 2>/dev/null | cut -d':' -f2-)
+            
+            local desc=""
+            [ -n "$service" ] && desc="$service"
+            [ -n "$reserved" ] && desc="$reserved ${YELLOW}[RESERVED]${NC}"
+            
+            printf "%-8s %-15s %-10s %-30b\n" "$port" "${process:0:15}" "${user:0:10}" "$desc"
+        fi
+    done
+    
+    echo ""
+    print_header "═══════════════════════════════════════════════════════════════"
+    print_info "Use '$SCRIPT_NAME check <port>' for details"
+    print_info "Use '$SCRIPT_NAME kill <port>' to free a port"
+    echo ""
+}
+
+# Check specific port
+check_port() {
+    local port="$1"
+    
+    if [ -z "$port" ]; then
+        print_error "Please specify a port"
+        return 1
+    fi
+    
+    print_header "═══════════════════════════════════════════════════════════════"
+    print_header "                PORT $port STATUS"
+    print_header "═══════════════════════════════════════════════════════════════"
+    echo ""
+    
+    local pid=$(get_port_info "$port")
+    
+    if [ -z "$pid" ]; then
+        print_info "Port $port is ${GREEN}FREE${NC}"
+        
+        # Check if reserved
+        local reserved=$(grep "^$port:" "$RESERVED_FILE" 2>/dev/null | cut -d':' -f2-)
+        if [ -n "$reserved" ]; then
+            print_warning "Reserved for: $reserved"
+        fi
+        
+        # Show history
+        local last_use=$(grep ":$port " "$HISTORY_FILE" 2>/dev/null | tail -1)
+        if [ -n "$last_use" ]; then
+            echo ""
+            print_info "Last used: $last_use"
+        fi
+    else
+        print_warning "Port $port is ${RED}IN USE${NC}"
+        echo ""
+        
+        local details=$(get_process_details "$pid")
+        local process=$(echo "$details" | cut -d'|' -f1)
+        local cmd=$(echo "$details" | cut -d'|' -f2)
+        local user=$(echo "$details" | cut -d'|' -f3)
+        
+        echo "  Process:  $process"
+        echo "  PID:      $pid"
+        echo "  User:     $user"
+        echo "  Command:  $cmd"
+        
+        # Service identification
+        local service=$(identify_service "$port")
+        [ -n "$service" ] && echo "  Service:  $service"
+        
+        # Uptime
+        if [ -d "/proc/$pid" ]; then
+            local start=$(stat -c %Y /proc/$pid 2>/dev/null)
+            if [ -n "$start" ]; then
+                local now=$(date +%s)
+                local uptime=$((now - start))
+                local hours=$((uptime / 3600))
+                local mins=$(( (uptime % 3600) / 60 ))
+                echo "  Uptime:   ${hours}h ${mins}m"
+            fi
+        fi
+        
+        echo ""
+        print_info "Kill with: $SCRIPT_NAME kill $port"
+    fi
+    
+    echo ""
+    print_header "═══════════════════════════════════════════════════════════════"
+}
+
+# Kill process on port
+kill_port() {
+    local port="$1"
+    
+    if [ -z "$port" ]; then
+        print_error "Please specify a port"
+        return 1
+    fi
+    
+    local pid=$(get_port_info "$port")
+    
+    if [ -z "$pid" ]; then
+        print_info "Port $port is not in use"
+        return 0
+    fi
+    
+    local details=$(get_process_details "$pid")
+    local process=$(echo "$details" | cut -d'|' -f1)
+    local cmd=$(echo "$details" | cut -d'|' -f2)
+    
+    print_warning "About to kill:"
+    echo "  Port:     $port"
+    echo "  Process:  $process (PID $pid)"
+    echo "  Command:  $cmd"
+    echo ""
+    
+    read -p "Continue? (y/N) " -n 1 -r
+    echo ""
+    
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        # Log to history
+        echo "$(date '+%Y-%m-%d %H:%M:%S') :$port $process (killed)" >> "$HISTORY_FILE"
+        
+        kill "$pid" 2>/dev/null && sleep 1
+        
+        # Check if still alive
+        if ps -p "$pid" > /dev/null 2>&1; then
+            print_warning "Process still alive, force killing..."
+            kill -9 "$pid" 2>/dev/null
+        fi
+        
+        print_success "Killed $process (PID $pid) on port $port"
+    else
+        print_info "Cancelled"
+    fi
+}
+
+# Reserve a port
+reserve_port() {
+    local port="$1"
+    local note="$2"
+    
+    if [ -z "$port" ] || [ -z "$note" ]; then
+        print_error "Usage: $SCRIPT_NAME reserve <port> <note>"
+        return 1
+    fi
+    
+    # Remove existing reservation
+    sed -i "/^$port:/d" "$RESERVED_FILE" 2>/dev/null
+    
+    # Add new reservation
+    echo "$port:$note" >> "$RESERVED_FILE"
+    
+    print_success "Port $port reserved: $note"
+}
+
+# Unreserve a port
+unreserve_port() {
+    local port="$1"
+    
+    if [ -z "$port" ]; then
+        print_error "Please specify a port"
+        return 1
+    fi
+    
+    sed -i "/^$port:/d" "$RESERVED_FILE" 2>/dev/null
+    print_success "Port $port unreserved"
+}
+
+# List reserved ports
+list_reserved() {
+    if [ ! -s "$RESERVED_FILE" ]; then
+        print_info "No reserved ports"
+        return 0
+    fi
+    
+    print_header "═══════════════════════════════════════════════════════════════"
+    print_header "                   RESERVED PORTS"
+    print_header "═══════════════════════════════════════════════════════════════"
+    echo ""
+    
+    while IFS=: read -r port note; do
+        printf "${CYAN}%-8s${NC} %s\n" "$port" "$note"
+    done < "$RESERVED_FILE"
+    
+    echo ""
+}
+
+# Show common ports
+show_common() {
+    print_header "═══════════════════════════════════════════════════════════════"
+    print_header "                   COMMON PORTS"
+    print_header "═══════════════════════════════════════════════════════════════"
+    echo ""
+    
+    cat << EOF
+${CYAN}Web:${NC}
+  80       HTTP
+  443      HTTPS
+  8080     HTTP Alternative
+  8443     HTTPS Alternative
+
+${CYAN}Databases:${NC}
+  3306     MySQL
+  5432     PostgreSQL
+  6379     Redis
+  27017    MongoDB
+  1433     MSSQL
+
+${CYAN}Development:${NC}
+  3000     React/Express (common)
+  5000     Flask (default)
+  8000     Django (default)
+  8888     Jupyter Notebook
+  9000     PHP (common)
+
+${CYAN}Services:${NC}
+  22       SSH
+  25       SMTP
+  53       DNS
+  5672     RabbitMQ
+  11211    Memcached
+
+EOF
+}
+
+# Suggest alternative ports
+suggest_ports() {
+    local port="$1"
+    
+    if [ -z "$port" ]; then
+        print_error "Please specify a port"
+        return 1
+    fi
+    
+    print_info "Port $port busy? Try these alternatives:"
+    echo ""
+    
+    local base=$port
+    local suggestions=()
+    
+    # Try +1, +10, +100, +1000
+    suggestions+=($((base + 1)))
+    suggestions+=($((base + 10)))
+    suggestions+=($((base + 100)))
+    suggestions+=($((base + 1000)))
+    
+    # Common alternatives
+    case "$port" in
+        3000) suggestions+=(3001 3002 5000 8000) ;;
+        8080) suggestions+=(8081 8082 8000 9000) ;;
+        5000) suggestions+=(5001 5002 3000 8000) ;;
+    esac
+    
+    for alt in "${suggestions[@]}"; do
+        local pid=$(get_port_info "$alt")
+        if [ -z "$pid" ]; then
+            echo -e "  ${GREEN}✓${NC} $alt (available)"
+        else
+            echo -e "  ${RED}✗${NC} $alt (in use)"
+        fi
+    done
+    
+    echo ""
+}
+
+# Show port history
+show_history() {
+    local port="$1"
+    
+    if [ -z "$port" ]; then
+        print_header "Recent port activity:"
+        tail -20 "$HISTORY_FILE" 2>/dev/null || print_info "No history yet"
+    else
+        print_header "Port $port history:"
+        grep ":$port " "$HISTORY_FILE" 2>/dev/null | tail -10 || print_info "No history for port $port"
+    fi
+}
+
+# Main command handling
+if [ $# -eq 0 ]; then
+    show_usage
+    exit 0
+fi
+
+COMMAND="$1"
+shift
+
+case "$COMMAND" in
+    list|ls)
+        list_ports
+        ;;
+    check)
+        check_port "$@"
+        ;;
+    kill)
+        kill_port "$@"
+        ;;
+    reserve)
+        reserve_port "$@"
+        ;;
+    unreserve)
+        unreserve_port "$@"
+        ;;
+    reserved)
+        list_reserved
+        ;;
+    common)
+        show_common
+        ;;
+    suggest)
+        suggest_ports "$@"
+        ;;
+    history)
+        show_history "$@"
+        ;;
+    -h|--help)
+        show_usage
+        ;;
+    -v|--version)
+        show_version
+        ;;
+    *)
+        print_error "Unknown command: $COMMAND"
+        echo "Use -h or --help for usage information"
+        exit 1
+        ;;
+esac
