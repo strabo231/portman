@@ -1,3 +1,5 @@
+[![Test PortMan](https://github.com/strabo231/portman/actions/workflows/test.yml/badge.svg)](https://github.com/strabo231/portman/actions/workflows/test.yml)
+
 # PortMan - Smart Port Manager
 
 Stop fumbling with `netstat`, `lsof`, and `grep`! PortMan makes port management simple and intuitive.
