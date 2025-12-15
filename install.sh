@@ -4,7 +4,7 @@ set -e
 
 INSTALL_DIR="/usr/local/bin"
 SCRIPT_NAME="portman"
-REPO_URL="https://raw.githubusercontent.com/YOUR_USERNAME/portman/main/portman"
+REPO_URL="https://raw.githubusercontent.com/strabo231/portman/main/portman"
 
 echo "🔌 PortMan Installer"
 echo "===================="
